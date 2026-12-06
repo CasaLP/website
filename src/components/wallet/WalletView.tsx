@@ -489,16 +489,6 @@ export function WalletView({ address }: { address: string }) {
   );
 }
 
-function weekEndingSunday(dateStr: string): string {
-  // Input: YYYY-MM-DD; Output: YYYY-MM-DD of the Sunday ending that week
-  const d = new Date(dateStr + "T00:00:00Z");
-  // getUTCDay: 0=Sunday, 6=Saturday. We want the Sunday at/after this date.
-  const day = d.getUTCDay();
-  const addDays = (7 - day) % 7; // 0 if already Sunday
-  d.setUTCDate(d.getUTCDate() + addDays);
-  return d.toISOString().slice(0, 10);
-}
-
 function PeriodToggle({
   value,
   onChange,
