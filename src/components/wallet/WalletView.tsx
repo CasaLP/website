@@ -8,7 +8,7 @@ import {
 import { supabase } from "@/lib/supabase";
 
 export function WalletView({ address }: { address: string }) {
-  const [period, setPeriod] = useState<"30D" | "90D" | "365D">("365D");
+  const [period, setPeriod] = useState<"30D" | "90D" | "365D" | "All">("365D");
   const [tab, setTab] = useState<"overview" | "history" | "details">(
     "overview",
   );
@@ -35,7 +35,11 @@ export function WalletView({ address }: { address: string }) {
     setHistoryPage(1); // Reset to first page on sort
   };
   const [historyError, setHistoryError] = useState<string | null>(null);
-  const [profitShare, setProfitShare] = useState<number | null>(0.25);
+  const [profitShare, setProfitShare] = useState<number | null>(null);
+  const [accountState, setAccountState] = useState<
+    "loading" | "ready" | "missing"
+  >("loading");
+  const [seriesLoaded, setSeriesLoaded] = useState(false);
   // Overview aggregates
   const [totalDeposits, setTotalDeposits] = useState<number | null>(null);
   const [pendingDeposits, setPendingDeposits] = useState<number | null>(null);
@@ -51,26 +55,33 @@ export function WalletView({ address }: { address: string }) {
     async function fetchAccountId() {
       if (!address || !address.trim()) {
         setAccountId(null);
+        setAccountState("missing");
         return;
       }
+      setAccountState("loading");
       try {
-        // Use ilike for case-insensitive match on address
         const { data, error } = await supabase
-          .from("accounts_migration")
-          .select("id")
+          .from("portfolio_accounts")
+          .select("id, profit_share")
+          .eq("status", "active")
           .ilike("address", address)
-          .maybeSingle(); // Use maybeSingle to avoid 406 if multiple matches (should be unique) or 0 matches
+          .maybeSingle();
 
         if (!cancelled) {
           if (!error && data) {
             setAccountId(data.id);
+            setProfitShare(Number(data.profit_share));
+            setAccountState("ready");
           } else {
             console.warn("Account not found for address:", address, error);
             setAccountId(null);
+            setProfitShare(null);
+            setAccountState("missing");
           }
         }
       } catch (e) {
         console.error("Error fetching account ID", e);
+        if (!cancelled) setAccountState("missing");
       }
     }
     fetchAccountId();
@@ -85,33 +96,40 @@ export function WalletView({ address }: { address: string }) {
     async function loadAggregates() {
       try {
         if (!accountId) return;
-        const { data, error } = await supabase
-          .from("transactions_migration")
-          .select("type, amount, timestamp")
-          .eq("account_id", accountId);
+        const [{ data, error }, latestValuation] = await Promise.all([
+          supabase
+            .from("cashflows")
+            .select("kind, amount_usd, occurred_on")
+            .eq("account_id", accountId),
+          supabase
+            .from("daily_valuations")
+            .select("as_of")
+            .eq("account_id", accountId)
+            .order("as_of", { ascending: false })
+            .limit(1)
+            .maybeSingle(),
+        ]);
 
         if (!cancelled) {
           if (!error && Array.isArray(data)) {
-            const lastSunday = getLastSunday();
-            const lastSundayStr = lastSunday.toISOString().slice(0, 10); // Use date-only for comparison if data is date-only
+            const bookedThrough = latestValuation.data?.as_of ?? "9999-12-31";
 
             let deposits = 0;
             let withdrawals = 0;
             let pDeposits = 0;
             let pWithdrawals = 0;
 
-            for (const r of data as any[]) {
-              const evt = String(r.type ?? "").toLowerCase();
-              const amt = Number(r.amount) || 0;
-              const ts = String(r.timestamp ?? "");
-              const date = ts.slice(0, 10);
-
-              if (date <= lastSundayStr) {
-                if (evt === "deposit") deposits += amt;
-                else if (evt === "withdrawal") withdrawals += amt;
-              } else {
-                if (evt === "deposit") pDeposits += amt;
-                else if (evt === "withdrawal") pWithdrawals += amt;
+            for (const r of data) {
+              const kind = String(r.kind ?? "");
+              const amt = Number(r.amount_usd) || 0;
+              const date = String(r.occurred_on ?? "");
+              const pending = date > bookedThrough;
+              if (kind === "deposit") {
+                if (pending) pDeposits += amt;
+                else deposits += amt;
+              } else if (kind === "withdrawal") {
+                if (pending) pWithdrawals += amt;
+                else withdrawals += amt;
               }
             }
             setTotalDeposits(deposits - withdrawals);
@@ -142,20 +160,26 @@ export function WalletView({ address }: { address: string }) {
       if (!accountId) return;
       const from = (historyPage - 1) * pageSize;
       const to = from + pageSize - 1;
+      const column = {
+        timestamp: "occurred_on",
+        type: "kind",
+        amount: "amount_usd",
+        method: "method",
+      }[sortConfig.key];
       const { data, error } = await supabase
-        .from("transactions_migration")
-        .select("timestamp, type, amount, method")
+        .from("cashflows")
+        .select("occurred_on, kind, amount_usd, method")
         .eq("account_id", accountId)
-        .order(sortConfig.key, { ascending: sortConfig.direction === "asc" })
+        .order(column, { ascending: sortConfig.direction === "asc" })
         .range(from, to);
       if (!cancelled) {
         if (!error && data) {
           setHistoryError(null);
           setHistory(
-            (data as any[]).map((r: any) => ({
-              date: r.timestamp,
-              event: String(r.type ?? "").toLowerCase(),
-              amount: Number(r.amount),
+            data.map((r) => ({
+              date: r.occurred_on,
+              event: String(r.kind ?? "").replaceAll("_", " "),
+              amount: Number(r.amount_usd),
               exchange: r.method ?? null,
             })),
           );
@@ -172,7 +196,7 @@ export function WalletView({ address }: { address: string }) {
     };
   }, [tab, accountId, historyPage, sortConfig]);
 
-  // Value series fetch from weekly_snapshots
+  // Value series from daily valuations. Client value is gross minus unsettled profit share.
   const [valueSeries, setValueSeries] = useState<Array<[number, number]>>([]);
   const [depositSeries, setDepositSeries] = useState<Array<[number, number]>>(
     [],
@@ -193,34 +217,44 @@ export function WalletView({ address }: { address: string }) {
   useEffect(() => {
     let cancelled = false;
     async function loadData() {
+      setSeriesLoaded(false);
       try {
-        if (!accountId) return;
+        if (!accountId) {
+          setValueSeries([]);
+          setDepositSeries([]);
+          setApy7d(null);
+          setApy30d(null);
+          setApy90d(null);
+          return;
+        }
         const now = new Date();
-        const lastSunday = getLastSunday();
-        const lastSundayStr = lastSunday.toISOString().slice(0, 10);
-
         const cutoff = new Date(now);
-        if (period === "30D") cutoff.setDate(now.getDate() - 30);
-        else if (period === "90D") cutoff.setDate(now.getDate() - 90);
-        else cutoff.setDate(now.getDate() - 365);
+        if (period === "30D") cutoff.setUTCDate(now.getUTCDate() - 30);
+        else if (period === "90D") cutoff.setUTCDate(now.getUTCDate() - 90);
+        else if (period === "365D") cutoff.setUTCDate(now.getUTCDate() - 365);
+        else cutoff.setUTCFullYear(2000);
         const cutoffStr = cutoff.toISOString().slice(0, 10);
 
-        // Load weekly snapshots
-        const [snapsRes, priorFlowRes] = await Promise.all([
+        const [snapsRes, priorFlowRes, apyRes] = await Promise.all([
           supabase
-            .from("weekly_snapshots_migration")
+            .from("daily_valuations")
+            .select("as_of, gross_value, fee_unsettled, net_flow_usd")
+            .eq("account_id", accountId)
+            .gte("as_of", cutoffStr)
+            .order("as_of", { ascending: true }),
+          supabase
+            .from("daily_valuations")
+            .select("net_flow_usd")
+            .eq("account_id", accountId)
+            .lt("as_of", cutoffStr),
+          supabase
+            .from("daily_valuations")
             .select(
-              "week_ending, total_value, net_contributions, fee_accrued_unsettled, fee_accrued_settled",
+              "as_of, gross_value, fee_unsettled, net_flow_usd, gain_usd, fee_usd",
             )
             .eq("account_id", accountId)
-            .gte("week_ending", cutoffStr)
-            .lte("week_ending", lastSundayStr)
-            .order("week_ending", { ascending: true }),
-          supabase
-            .from("weekly_snapshots_migration")
-            .select("net_contributions")
-            .eq("account_id", accountId)
-            .lt("week_ending", cutoffStr),
+            .gte("as_of", daysAgo(100))
+            .order("as_of", { ascending: true }),
         ]);
 
         if (cancelled) return;
@@ -230,49 +264,50 @@ export function WalletView({ address }: { address: string }) {
         let cumNetFlow = 0;
 
         if (!priorFlowRes.error && priorFlowRes.data) {
-          cumNetFlow = (priorFlowRes.data as any[]).reduce(
-            (sum, r) => sum + (Number(r.net_contributions) || 0),
+          cumNetFlow = priorFlowRes.data.reduce(
+            (sum, r) => sum + (Number(r.net_flow_usd) || 0),
             0,
           );
         }
 
         if (!snapsRes.error && Array.isArray(snapsRes.data)) {
-          // Process snapshots
-          const snaps = (snapsRes.data as any[])
-            .map((r: any) => ({
-              ts: Math.floor(new Date(r.week_ending).getTime() / 1000),
-              val:
-                (Number(r.total_value) || 0) -
-                (Number(r.fee_accrued_unsettled) || 0) -
-                (Number(r.fee_accrued_settled) || 0),
-              flow: Number(r.net_contributions) || 0,
-            }))
-            .sort((a, b) => a.ts - b.ts);
-
-          // We need an initial cumulative deposit value.
-          // Since we only have snapshots in the window, we might miss prior deposits.
-          // For visualization, we can start cumNetFlow at 0 or try to fetch sum of all prior net_contributions.
-          // Let's try to fetch prior sum to be accurate on "Total Deposited" line if possible,
-          // or just accumulate from window start.
-          // Simplified approach: accumulate from window start (relative to chart start).
-
-          for (const s of snaps) {
-            seriesVals.push([s.ts, s.val]);
-            cumNetFlow += s.flow;
-            seriesDeps.push([s.ts, cumNetFlow]);
+          for (const r of snapsRes.data) {
+            const ts = Math.floor(
+              new Date(`${r.as_of}T00:00:00Z`).getTime() / 1000,
+            );
+            seriesVals.push([
+              ts,
+              (Number(r.gross_value) || 0) - (Number(r.fee_unsettled) || 0),
+            ]);
+            cumNetFlow += Number(r.net_flow_usd) || 0;
+            seriesDeps.push([ts, cumNetFlow]);
           }
-
           setValueSeries(seriesVals);
           setDepositSeries(seriesDeps);
         } else {
           setValueSeries([]);
           setDepositSeries([]);
         }
+
+        if (!apyRes.error && Array.isArray(apyRes.data)) {
+          setApy7d(trailingApy(apyRes.data, 7));
+          setApy30d(trailingApy(apyRes.data, 30));
+          setApy90d(trailingApy(apyRes.data, 90));
+        } else {
+          setApy7d(null);
+          setApy30d(null);
+          setApy90d(null);
+        }
       } catch {
         if (!cancelled) {
           setValueSeries([]);
           setDepositSeries([]);
+          setApy7d(null);
+          setApy30d(null);
+          setApy90d(null);
         }
+      } finally {
+        if (!cancelled) setSeriesLoaded(true);
       }
     }
     loadData();
@@ -280,164 +315,6 @@ export function WalletView({ address }: { address: string }) {
       cancelled = true;
     };
   }, [accountId, period]);
-
-  // Helper function to compute APY for a given number of weeks by averaging weekly performance
-  async function computeApyForWeeks(
-    weeks: number,
-    setApy: (apy: number | null) => void,
-    cancelled: { current: boolean },
-  ) {
-    try {
-      if (!accountId) return setApy(null);
-
-      const requestedEndSunday = getLastSunday();
-      const cutoff = new Date(requestedEndSunday);
-      cutoff.setUTCDate(cutoff.getUTCDate() - weeks * 7);
-      cutoff.setUTCDate(cutoff.getUTCDate() - 7); // Add buffer for start point
-      const cutoffStr = cutoff.toISOString().slice(0, 10);
-
-      // 1. Fetch weekly snapshots
-      const { data, error } = await supabase
-        .from("weekly_snapshots_migration")
-        .select(
-          "week_ending, total_value, net_contributions, fee_accrued_unsettled, fee_accrued_settled",
-        )
-        .eq("account_id", accountId)
-        .gte("week_ending", cutoffStr)
-        .order("week_ending", { ascending: true });
-
-      if (cancelled.current) return;
-
-      if (error || !Array.isArray(data)) {
-        setApy(null);
-        return;
-      }
-
-      const snaps = data
-        .map((r: any) => ({
-          ts: Math.floor(new Date(r.week_ending).getTime() / 1000),
-          val:
-            (Number(r.total_value) || 0) -
-            (Number(r.fee_accrued_unsettled) || 0) -
-            (Number(r.fee_accrued_settled) || 0),
-          flow: Number(r.net_contributions) || 0,
-        }))
-        .sort((a, b) => a.ts - b.ts);
-
-      if (snaps.length < 2) {
-        setApy(null);
-        return;
-      }
-
-      // 2. Iterate week by week and calculate weekly return
-      const weeklyApys: number[] = [];
-      let currentEndSunday = requestedEndSunday;
-      const currentEndTs = Math.floor(currentEndSunday.getTime() / 1000);
-
-      // Find indices in sorted snaps
-      // We need to walk backwards from requestedEndSunday 'weeks' times.
-
-      for (let i = 0; i < weeks; i++) {
-        // Target Sunday for end of this week
-        const targetEndTs = currentEndTs - i * 7 * 24 * 3600;
-        // Target Sunday for start of this week (previous week end)
-        const targetStartTs = targetEndTs - 7 * 24 * 3600;
-
-        // Find points in snaps approx matching these timestamps
-        const endSnap = snaps.find(
-          (s) => Math.abs(s.ts - targetEndTs) < 3 * 24 * 3600,
-        );
-        const startSnap = snaps.find(
-          (s) => Math.abs(s.ts - targetStartTs) < 3 * 24 * 3600,
-        );
-
-        if (startSnap && endSnap) {
-          const startValue = startSnap.val;
-          const endValue = endSnap.val;
-          const startTs = startSnap.ts;
-          const endTs = endSnap.ts;
-          // The flow for this week is in the endSnap
-          const flowAmount = endSnap.flow;
-
-          // Dietz calculation for one week
-          // Flow is assumed to be at endTs (snapshot time)
-          const flows = [{ ts: endTs, amount: flowAmount }];
-
-          const r = modifiedDietzReturn({
-            startValue,
-            endValue,
-            startTs,
-            endTs,
-            flows,
-          });
-
-          if (Number.isFinite(r)) {
-            // Annualize: (1+r)^52 - 1 approximately, or (1+r)^(365/7)
-            const days = (endTs - startTs) / 86400;
-            const annual = Math.pow(1 + r, 365 / days) - 1;
-            weeklyApys.push(annual);
-          }
-        }
-      }
-
-      if (weeklyApys.length === 0) {
-        setApy(null);
-        return;
-      }
-
-      // 3. Average the weekly APYs
-      const avgApy = weeklyApys.reduce((a, b) => a + b, 0) / weeklyApys.length;
-      setApy(avgApy);
-    } catch (err) {
-      console.error("APY calculation error:", err);
-      if (!cancelled.current) setApy(null);
-    }
-  }
-
-  // Compute 7D, 30D, and 90D APY using Modified Dietz to neutralize deposits/withdrawals
-  useEffect(() => {
-    let cancelled = { current: false };
-    async function computeApys() {
-      await Promise.all([
-        computeApyForWeeks(1, setApy7d, cancelled), // 7D (1 week)
-        computeApyForWeeks(4, setApy30d, cancelled), // 30D (4 weeks)
-        computeApyForWeeks(12, setApy90d, cancelled), // 90D (12 weeks)
-      ]);
-    }
-    computeApys();
-    return () => {
-      cancelled.current = true;
-    };
-  }, [accountId]);
-
-  function modifiedDietzReturn({
-    startValue,
-    endValue,
-    startTs,
-    endTs,
-    flows,
-  }: {
-    startValue: number;
-    endValue: number;
-    startTs: number;
-    endTs: number;
-    flows: Array<{ ts: number; amount: number }>;
-  }) {
-    const periodLength = Math.max(1, endTs - startTs);
-    let weightedFlows = 0;
-    let netFlows = 0;
-    for (const f of flows) {
-      if (f.ts < startTs || f.ts > endTs) continue;
-      const weight = 1 - (f.ts - startTs) / periodLength; // weight of capital time in period
-      weightedFlows += f.amount * Math.max(0, Math.min(1, weight));
-      netFlows += f.amount;
-    }
-    const denominator = startValue + weightedFlows;
-    if (!Number.isFinite(denominator) || Math.abs(denominator) < 1e-9) {
-      return NaN;
-    }
-    return (endValue - startValue - netFlows) / denominator;
-  }
 
   return (
     <div className="space-y-6">
@@ -454,8 +331,16 @@ export function WalletView({ address }: { address: string }) {
         </div>
         {chartData.length > 0 ? (
           <ModernPerformanceChart data={chartData} />
-        ) : (
+        ) : accountState === "missing" ? (
+          <div className="h-64 flex items-center justify-center text-sm text-muted-foreground">
+            No portfolio account for this address.
+          </div>
+        ) : accountState !== "ready" || !seriesLoaded ? (
           <LineChartSkeleton />
+        ) : (
+          <div className="h-64 flex items-center justify-center text-sm text-muted-foreground">
+            No valuations in this period.
+          </div>
         )}
       </section>
 
@@ -493,10 +378,15 @@ function PeriodToggle({
   value,
   onChange,
 }: {
-  value: "30D" | "90D" | "365D";
-  onChange: (v: "30D" | "90D" | "365D") => void;
+  value: "30D" | "90D" | "365D" | "All";
+  onChange: (v: "30D" | "90D" | "365D" | "All") => void;
 }) {
-  const options: Array<"30D" | "90D" | "365D"> = ["30D", "90D", "365D"];
+  const options: Array<"30D" | "90D" | "365D" | "All"> = [
+    "30D",
+    "90D",
+    "365D",
+    "All",
+  ];
   return (
     <div className="inline-flex items-center gap-1 rounded-md border border-border bg-card p-1">
       {options.map((label) => (
@@ -832,22 +722,57 @@ function HistoryTable({
 
 function formatDate(d: string) {
   try {
+    const iso = d.length === 10 ? `${d}T12:00:00Z` : d;
     return new Intl.DateTimeFormat(undefined, {
       year: "numeric",
       month: "short",
       day: "2-digit",
-    }).format(new Date(d));
+      timeZone: "UTC",
+    }).format(new Date(iso));
   } catch {
     return d;
   }
 }
 
-// Helper function to get the most recent Sunday (or today if it's Sunday)
-function getLastSunday(): Date {
-  const now = new Date();
-  const day = now.getUTCDay(); // 0=Sunday, 6=Saturday
-  const lastSunday = new Date(now);
-  lastSunday.setUTCDate(now.getUTCDate() - day);
-  lastSunday.setUTCHours(23, 59, 59, 999);
-  return lastSunday;
+function daysAgo(days: number) {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - days);
+  return d.toISOString().slice(0, 10);
+}
+
+function trailingApy(
+  rows: Array<{
+    as_of: string;
+    gross_value: number;
+    fee_unsettled: number;
+    net_flow_usd: number;
+  }>,
+  days: number,
+) {
+  if (rows.length < 2) return null;
+  const end = rows[rows.length - 1];
+  const endDate = new Date(`${end.as_of}T00:00:00Z`);
+  const startCutoff = new Date(endDate);
+  startCutoff.setUTCDate(startCutoff.getUTCDate() - days);
+  const start = [...rows]
+    .reverse()
+    .find((r) => new Date(`${r.as_of}T00:00:00Z`) <= startCutoff);
+  if (!start || start.as_of === end.as_of) return null;
+
+  const startValue =
+    (Number(start.gross_value) || 0) - (Number(start.fee_unsettled) || 0);
+  const endValue =
+    (Number(end.gross_value) || 0) - (Number(end.fee_unsettled) || 0);
+  const netFlow = rows
+    .filter((r) => r.as_of > start.as_of && r.as_of <= end.as_of)
+    .reduce((sum, r) => sum + (Number(r.net_flow_usd) || 0), 0);
+  if (!Number.isFinite(startValue) || Math.abs(startValue) < 1e-9) return null;
+  const periodReturn = (endValue - startValue - netFlow) / startValue;
+  const elapsed =
+    (endDate.getTime() - new Date(`${start.as_of}T00:00:00Z`).getTime()) /
+    86400000;
+  if (elapsed <= 0 || !Number.isFinite(periodReturn) || periodReturn <= -1) {
+    return null;
+  }
+  return Math.pow(1 + periodReturn, 365 / elapsed) - 1;
 }
