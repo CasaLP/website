@@ -6,6 +6,13 @@ import {
 } from "@/components/ui/chart";
 import { supabase } from "@/lib/supabase";
 
+const TABLE_SUFFIX = process.env.NEXT_PUBLIC_TABLE_SUFFIX ?? "";
+const TABLES = {
+  accounts: `portfolio_accounts${TABLE_SUFFIX}`,
+  cashflows: `cashflows${TABLE_SUFFIX}`,
+  valuations: `daily_valuations${TABLE_SUFFIX}`,
+} as const;
+
 export function WalletView({ address }: { address: string }) {
   const [period, setPeriod] = useState<"30D" | "90D" | "365D" | "All">("365D");
   const [tab, setTab] = useState<"overview" | "history" | "details">(
@@ -60,7 +67,7 @@ export function WalletView({ address }: { address: string }) {
       setAccountState("loading");
       try {
         const { data, error } = await supabase
-          .from("portfolio_accounts")
+          .from(TABLES.accounts)
           .select("id, profit_share")
           .eq("status", "active")
           .ilike("address", address)
@@ -97,11 +104,11 @@ export function WalletView({ address }: { address: string }) {
         if (!accountId) return;
         const [{ data, error }, latestValuation] = await Promise.all([
           supabase
-            .from("cashflows")
+            .from(TABLES.cashflows)
             .select("kind, amount_usd, occurred_on")
             .eq("account_id", accountId),
           supabase
-            .from("daily_valuations")
+            .from(TABLES.valuations)
             .select("as_of")
             .eq("account_id", accountId)
             .order("as_of", { ascending: false })
@@ -166,7 +173,7 @@ export function WalletView({ address }: { address: string }) {
         method: "method",
       }[sortConfig.key];
       const { data, error } = await supabase
-        .from("cashflows")
+        .from(TABLES.cashflows)
         .select("occurred_on, kind, amount_usd, method")
         .eq("account_id", accountId)
         .order(column, { ascending: sortConfig.direction === "asc" })
@@ -234,20 +241,21 @@ export function WalletView({ address }: { address: string }) {
         else cutoff.setUTCFullYear(2000);
         const cutoffStr = cutoff.toISOString().slice(0, 10);
 
-        const [snapsRes, priorFlowRes, apyRes] = await Promise.all([
+        const [snapsRes, flowsRes, apyRes] = await Promise.all([
           supabase
-            .from("daily_valuations")
+            .from(TABLES.valuations)
             .select("as_of, gross_value, fee_unsettled, net_flow_usd")
             .eq("account_id", accountId)
             .gte("as_of", cutoffStr)
             .order("as_of", { ascending: true }),
           supabase
-            .from("daily_valuations")
-            .select("net_flow_usd")
+            .from(TABLES.cashflows)
+            .select("occurred_on, kind, amount_usd")
             .eq("account_id", accountId)
-            .lt("as_of", cutoffStr),
+            .in("kind", ["deposit", "withdrawal"])
+            .order("occurred_on", { ascending: true }),
           supabase
-            .from("daily_valuations")
+            .from(TABLES.valuations)
             .select(
               "as_of, gross_value, fee_unsettled, net_flow_usd, gain_usd, fee_usd",
             )
@@ -260,17 +268,22 @@ export function WalletView({ address }: { address: string }) {
 
         let seriesVals: Array<[number, number]> = [];
         let seriesDeps: Array<[number, number]> = [];
+        const sortedFlows =
+          !flowsRes.error && Array.isArray(flowsRes.data) ? flowsRes.data : [];
+        let flowIdx = 0;
         let cumNetFlow = 0;
-
-        if (!priorFlowRes.error && priorFlowRes.data) {
-          cumNetFlow = priorFlowRes.data.reduce(
-            (sum, r) => sum + (Number(r.net_flow_usd) || 0),
-            0,
-          );
-        }
 
         if (!snapsRes.error && Array.isArray(snapsRes.data)) {
           for (const r of snapsRes.data) {
+            while (
+              flowIdx < sortedFlows.length &&
+              String(sortedFlows[flowIdx].occurred_on ?? "") <= r.as_of
+            ) {
+              const f = sortedFlows[flowIdx];
+              const amt = Number(f.amount_usd) || 0;
+              cumNetFlow += f.kind === "deposit" ? amt : -amt;
+              flowIdx++;
+            }
             const ts = Math.floor(
               new Date(`${r.as_of}T00:00:00Z`).getTime() / 1000,
             );
@@ -278,7 +291,6 @@ export function WalletView({ address }: { address: string }) {
               ts,
               (Number(r.gross_value) || 0) - (Number(r.fee_unsettled) || 0),
             ]);
-            cumNetFlow += Number(r.net_flow_usd) || 0;
             seriesDeps.push([ts, cumNetFlow]);
           }
           setValueSeries(seriesVals);
