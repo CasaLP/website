@@ -1,6 +1,5 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown } from "lucide-react";
 import {
   LineChartSkeleton,
   ModernPerformanceChart,
@@ -628,11 +627,11 @@ function HistoryTable({
 }) {
   const getSortIcon = (key: typeof sortConfig.key) => {
     if (sortConfig.key !== key)
-      return <ArrowUpDown className="ml-1 h-3 w-3 opacity-50" />;
+      return <ArrowUpDownIcon className="ml-1 h-3 w-3 opacity-50" />;
     return sortConfig.direction === "asc" ? (
-      <ArrowUp className="ml-1 h-3 w-3" />
+      <ArrowUpIcon className="ml-1 h-3 w-3" />
     ) : (
-      <ArrowDown className="ml-1 h-3 w-3" />
+      <ArrowDownIcon className="ml-1 h-3 w-3" />
     );
   };
 
@@ -775,4 +774,60 @@ function trailingApy(
     return null;
   }
   return Math.pow(1 + periodReturn, 365 / elapsed) - 1;
+}
+
+function ArrowUpIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="m5 12 7-7 7 7" />
+      <path d="M12 19V5" />
+    </svg>
+  );
+}
+
+function ArrowDownIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="M12 5v14" />
+      <path d="m19 12-7 7-7-7" />
+    </svg>
+  );
+}
+
+function ArrowUpDownIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <path d="m21 16-4 4-4-4" />
+      <path d="M17 20V4" />
+      <path d="m3 8 4-4 4 4" />
+      <path d="M7 4v16" />
+    </svg>
+  );
 }
